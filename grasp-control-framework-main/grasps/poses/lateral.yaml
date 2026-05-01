@@ -1,0 +1,13 @@
+name: lateral
+description: Thumb pad against side of bent index — key-grip style.
+pose:
+  THUMB: 110
+  INDEX: 140
+  MIDDLE: 170
+  RING: 110
+  PINKY: 160
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [key, card, flat_thin_object]
+  opening_width_cm: 1.0

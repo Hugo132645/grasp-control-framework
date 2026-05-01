@@ -1,0 +1,13 @@
+name: tripod
+description: Thumb + index + middle in a three-point contact.
+pose:
+  THUMB: 95
+  INDEX: 100
+  MIDDLE: 100
+  RING: 110
+  PINKY: 160
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [pen, marker, small_tool]
+  opening_width_cm: 2.0

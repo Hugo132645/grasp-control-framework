@@ -1,0 +1,13 @@
+name: pinch
+description: Thumb + index tip-to-tip, other fingers curled out of the way.
+pose:
+  THUMB: 100
+  INDEX: 110
+  MIDDLE: 170
+  RING: 110
+  PINKY: 160
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [pen, coin, small_object]
+  opening_width_cm: 1.5

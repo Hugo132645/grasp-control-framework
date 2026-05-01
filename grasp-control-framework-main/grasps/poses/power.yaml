@@ -1,0 +1,13 @@
+name: power
+description: Full fist around a larger object — all fingers fully flexed.
+pose:
+  THUMB: 140
+  INDEX: 180
+  MIDDLE: 180
+  RING: 120
+  PINKY: 175
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [ball, apple, large_handle]
+  opening_width_cm: 8.0

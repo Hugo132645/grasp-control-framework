@@ -1,0 +1,599 @@
+GRASP CONTROL FRAMEWORK -- STRUCTURE AND STATUS
+================================================
+
+This document explains every file in this repo: what it does, why it
+is there, and what is still missing.
+
+
+1. AT A GLANCE
+--------------
+
+The framework runs the full grasp pipeline:
+
+    detect object -> pick target -> choose grasp -> pre-grasp shape
+        -> close fingers -> operator lifts -> validate -> retry if needed
+
+The "arm" is just a forearm (wrist + hand assembly). It has no shoulder,
+no elbow, no stand. A human operator holds and positions it. So
+everything related to "moving the arm somewhere" is a human action; the
+code only controls the seven servos on the hand and wrist.
+
+Layers, top to bottom. Each layer only depends on the ones below it:
+
+    pipeline/    orchestration
+    perception/  detection, mapping, target selection, hand locator, width
+    validation/  success check, retry policy
+    grasps/      pose library, interpolation, executor
+    hand/        hardware I/O (serial controller and constants)
+    configs/     runtime tunables
+    scripts/     entry points for humans
+    tests/       logic tests, no hardware
+
+
+2. DIRECTORY TREE
+-----------------
+
+    hand/
+        __init__.py
+        controller.py
+    grasps/
+        __init__.py
+        library.py
+        poses/
+            cylindrical.yaml
+            hook.yaml
+            lateral.yaml
+            pinch.yaml
+            power.yaml
+            tripod.yaml
+    perception/
+        __init__.py
+        perception.py
+    validation/
+        __init__.py
+        validator.py
+    pipeline/
+        __init__.py
+        pipeline.py
+    configs/
+        hardware.yaml
+        object_grasp_map.yaml
+    scripts/
+        demo.py
+        record_grasp.py
+    tests/
+        test_grasps.py
+        test_perception.py
+        test_pipeline.py
+        test_validation.py
+    hand_tracker.py     -- separate teleop tool, see section 11
+    requirements.txt
+    README.md
+    STRUCTURE.txt       -- this file
+
+
+3. THE HAND PACKAGE -- hand/
+----------------------------
+
+hand/controller.py
+    The single owner of the serial link to the microcontroller. Every
+    other module that wants to move the hand goes through
+    HandController.send_pose. Two writers on one serial port produce
+    garbled frames, so this is enforced by convention -- only one
+    HandController is created per process.
+
+    Defines all hardware constants:
+
+        FINGER_NAMES, POSE_CHANNELS    channel order on the serial frame
+        SERVO_MIN, SERVO_MAX           gross servo range
+        SERVO_RANGES                   per-finger close limits
+        WRIST_NEUTRAL, WRIST_LEFT,
+        WRIST_RIGHT                    roll endpoints
+        WRIST_PITCH_NEUTRAL,
+        WRIST_PITCH_FORWARD_MIN,
+        WRIST_PITCH_BACKWARD_MAX       pitch range, asymmetric
+        FRAME_START, FRAME_END,
+        DEFAULT_BAUD                   serial frame format
+
+    HandController.send_pose accepts either a dict or a 7-element list.
+    Channel order on the wire is THUMB, INDEX, MIDDLE, RING, PINKY,
+    WRIST_ROLL, WRIST_PITCH. Values are clamped per channel; wrist
+    pitch has tighter mechanical limits than the gross 0 to 180 servo
+    range.
+
+    dry_run=True prints frames instead of writing them, so the demos
+    and tests can exercise the pipeline without hardware.
+
+hand/__init__.py
+    Re-exports everything the rest of the codebase imports from this
+    package.
+
+
+4. THE GRASPS PACKAGE -- grasps/
+--------------------------------
+
+grasps/library.py
+    Four things in one file because they are always used together:
+
+    (a) Grasp dataclass. Holds name, pose dict (channel -> servo
+        angle), and meta dict.
+
+    (b) GraspLibrary. On construction, auto-discovers every YAML under
+        grasps/poses/, validates that each has all seven channels, and
+        exposes get(name) and names(). Adding a grasp is a YAML file,
+        no code change.
+
+    (c) Interpolation curves: linear, cosine, min_jerk. min_jerk is
+        the default because it has zero velocity AND zero acceleration
+        at both endpoints, the kindest curve for cheap servos.
+        interpolate(start, end, steps, curve) yields intermediate
+        poses.
+
+    (d) GraspExecutor. Combines the above. execute_grasp(name,
+        duration_s, curve, tighten_factor) interpolates from the
+        controller's last pose to the target pose at rate_hz, calling
+        controller.send_pose at each step. tighten_factor biases
+        finger channels toward fully closed for the retry-tighter
+        case; wrist channels are not tightened.
+
+grasps/poses/*.yaml
+    Six built-in grasps, one per file:
+
+        cylindrical    wrap-around for bottles, cans, cups
+        hook           curled fingers for handles
+        lateral        thumb against side of bent index, key-grip
+        pinch          thumb plus index tip-to-tip, small objects
+        power          full fist for balls and large items
+        tripod         thumb plus index plus middle, three-point
+
+    Each file has a name, a pose dict (servo angle per channel), and
+    a meta dict with suitable_for and opening_width_cm.
+
+    These angle values are reasonable starter guesses. They need to
+    be verified one at a time on real hardware -- see section 15.
+
+grasps/__init__.py
+    Re-exports.
+
+
+5. THE PERCEPTION PACKAGE -- perception/
+----------------------------------------
+
+perception/perception.py
+    Everything visual lives in one file:
+
+    Detection (dataclass)
+        label, bbox (x1, y1, x2, y2), mask (optional segmentation),
+        confidence.
+
+    Detector
+        Backend-agnostic wrapper. Default backend is YOLO via
+        ultralytics, lazy imported so this module loads even without
+        ultralytics installed. Default weights are yolov8n.pt, the
+        small COCO-pretrained model. detect(frame_bgr) returns a list
+        of Detection. Swapping backends (custom YOLO, OWL-ViT, SAM) is
+        a thirty-line change here, zero changes elsewhere.
+
+    MockDetector
+        Returns canned Detection objects. Used by tests and by the
+        demo's mock mode so the pipeline runs without a camera or
+        weights.
+
+    pick_target(detections, strategy, image_shape, preferred_label)
+        Picks one Detection from many. Strategies:
+
+            confidence    highest score
+            largest       biggest bbox area, proxy for closest object
+            center        bbox center nearest the image center
+            label         first match for a preferred label, else
+                          fall back to confidence
+
+    HandLocator
+        Wraps MediaPipe to find the robotic hand in a frame. Returns
+        the hand's bounding box. The validator uses this to
+        disambiguate "object gone because in the grip" from "object
+        gone because it fell off-frame".
+
+    ObjectToGraspMapper
+        Loads configs/object_grasp_map.yaml. grasp_for(label) returns
+        a grasp name, falling back to the configured default for
+        unknown objects. The mapping lives in YAML, not in a Python
+        dict, so non-coders can extend it and so different demo
+        configurations can be A/B tested without code changes.
+
+    estimate_width_cm(detection, depth_frame, intrinsics, px_per_cm,
+                      depth_scale)
+        Two paths:
+
+        - Depth path. Similar triangles. width_m = bbox_w_px *
+          depth_m / fx. Samples a small median patch around the bbox
+          center to survive single-pixel depth holes.
+
+        - RGB path. bbox_w_px / px_per_cm. Assumes a roughly fixed
+          working distance and a calibrated px_per_cm.
+
+perception/__init__.py
+    Re-exports.
+
+
+6. THE VALIDATION PACKAGE -- validation/
+----------------------------------------
+
+validation/validator.py
+
+    ValidationResult
+        success bool, plus a reason string.
+
+    SuccessValidator
+        Compares before and after frames, plus the operator's hand
+        region in the after frame if a hand_locator was provided.
+        Decision table:
+
+            object still at original bbox     -> not_lifted
+            object moved, overlaps hand       -> ok (held)
+            object moved, far from hand       -> slipped
+            object gone, hand visible         -> ok (occluded by hand)
+            object gone, no hand info         -> dropped
+            object moved, no hand locator     -> ok (movement is the
+                                                    only signal we
+                                                    have)
+
+    decide_next(result, attempt_idx)
+        Maps reason to action: retry_wider, retry_tighter,
+        retry_relift, give_up, done, retry. Kept separate from
+        SuccessValidator because "what happened" and "what to do
+        about it" change at different rates -- the validator is
+        driven by vision accuracy, the policy by how confident you
+        want to be before giving up.
+
+validation/__init__.py
+    Re-exports.
+
+
+7. THE PIPELINE PACKAGE -- pipeline/
+------------------------------------
+
+pipeline/pipeline.py
+
+    pre_grasp_pose(target_grasp, object_width_cm, margin_cm,
+                    retry_extra_cm)
+        Computes the hand shape just before contact. Fingers are
+        interpolated between fully open (0 degrees, max aperture) and
+        the target grasp's closed pose (which corresponds to
+        meta.opening_width_cm). The interpolation factor t is chosen
+        so the resulting aperture is roughly object_width_cm + margin
+        + retry_extra. Without per-grasp width calibration this is
+        approximate; tune MAX_APERTURE_CM and meta.opening_width_cm
+        to tighten it.
+
+    default_lift_trigger()
+        Blocks on input() until the operator presses ENTER. The
+        pipeline calls this between executor.execute_grasp (fingers
+        close) and capturing the after frame, so the validator sees
+        the lifted scene and not a mid-close one. Replaceable for
+        tests with a no-op lambda.
+
+    GraspAttempt
+        Return value for run(): label, grasp_name, success, reason,
+        attempts.
+
+    GraspPipeline.run(frame_grabber, max_retries, object_width_cm)
+        Main loop:
+
+            grab before-frame
+            detect, pick_target, mapper.grasp_for, library.get
+            pre-grasp shape, controller.send_pose
+            executor.execute_grasp(name, tighten_factor)
+            lift_trigger()  -- blocks on the operator
+            grab after-frame
+            validator.check, decide_next:
+                done           -> return success
+                give_up        -> return failure
+                retry_wider    -> increase retry_extra_cm, loop
+                retry_tighter  -> increase tighten_factor, loop
+                else           -> loop unchanged
+
+pipeline/__init__.py
+    Re-exports.
+
+
+8. CONFIGS -- configs/
+----------------------
+
+configs/hardware.yaml
+    Runtime tunables, not committed to code: serial port and baud,
+    camera index and px_per_cm fallback, detector backend and
+    model_path and conf_threshold. Currently used as a reference;
+    demo.py reads defaults from argparse rather than this file. Wire
+    it in if you want one source of truth.
+
+configs/object_grasp_map.yaml
+    Object label maps to grasp name. Has a default grasp (power) for
+    unknown labels, an explicit map for the eleven supported objects,
+    and COCO aliases (sports ball, orange, banana, cell phone) so
+    YOLO's default outputs work without translation.
+
+    Several mapped labels (pen, marker, key, coin, card) are NOT in
+    COCO and will only resolve if you train or fine-tune a custom
+    detector for them.
+
+
+9. SCRIPTS -- scripts/
+----------------------
+
+scripts/demo.py
+    Two subcommands.
+
+    servo NAME
+        Executes one named grasp without vision. Hardware bringup
+        tool.
+            python scripts/demo.py servo pinch --dry-run
+            python scripts/demo.py servo pinch --port /dev/ttyUSB0
+
+    pipeline
+        Runs the full pipeline.
+            python scripts/demo.py pipeline           live YOLO + camera
+            python scripts/demo.py pipeline --mock    no camera, no YOLO
+
+        Live mode uses HandLocator and the real lift trigger
+        (operator presses ENTER). Mock mode uses canned detections,
+        skips the prompt, and runs end-to-end so you can verify the
+        wiring on any machine. If YOLO weights are not loadable in
+        live mode, falls back to MockDetector with a synthetic
+        bottle.
+
+scripts/record_grasp.py
+    Reads the last row of a hand_tracker quant CSV and writes it as
+    a new grasp YAML.
+        python scripts/record_grasp.py mygrip --from-csv logs/sess_quant.csv
+    Hold the target pose during teleop, log to CSV, then run this.
+
+
+10. TESTS -- tests/
+-------------------
+
+Pure logic, no hardware. Anything touching serial, camera, or model
+weights is exercised manually through scripts/demo.py.
+
+    tests/test_grasps.py        library loading and interpolation
+                                curves, seven cases
+    tests/test_perception.py    detector mock, object mapping,
+                                pick_target, width estimator (both
+                                paths), fifteen cases
+    tests/test_validation.py    every branch of the validator
+                                decision table, six cases
+    tests/test_pipeline.py      pre-grasp width-aware shaping
+                                behavior, four cases
+
+Run them with:
+    python -m pytest tests/ -q
+
+Total: thirty-two unit tests, all passing.
+
+
+11. HAND_TRACKER.PY -- separate teleop tool
+-------------------------------------------
+
+A standalone OpenCV plus MediaPipe teleop script that watches the
+operator's biological hand and streams servo angles to the same
+microcontroller. It has its own serial handling and its own copy of
+the servo range constants.
+
+This file is OUTSIDE the grasp framework. It is used to:
+
+    - Calibrate finger ranges by holding open and fist poses.
+    - Record poses for new grasps (used with scripts/record_grasp.py).
+    - Live teleoperation when you do not want autonomous control.
+
+A future refactor would route hand_tracker.py through HandController
+so teleop and grasp execution share one serial owner. Today they each
+open the same port independently, which is fine because they do not
+run at the same time, but it is a footgun.
+
+
+12. THE WRIST CONSTRAINT
+------------------------
+
+The wrist hardware has two degrees of freedom:
+
+    roll     pronation and supination, twist like a screw, symmetric
+    pitch    palm forward and back, asymmetric, less travel backward
+             (servo limits clamped to roughly thirty to one-twenty in
+             WRIST_PITCH_FORWARD_MIN and _BACKWARD_MAX)
+
+There is NO yaw, no lateral wrist tilt. If the object is laying at an
+angle on the table, the operator must rotate the whole forearm to
+match -- the hand cannot tilt sideways at the wrist. No code path
+tries to use a yaw channel; the seven-channel POSE_CHANNELS schema
+enforces this structurally.
+
+
+13. DATA FLOW
+-------------
+
+    camera frame (or mock zero array)
+        |
+        v
+    Detector.detect(frame)  ->  list of Detection
+        |
+        v
+    pick_target(...)  ->  one Detection
+        |
+        v
+    ObjectToGraspMapper.grasp_for(label)  ->  grasp_name
+        |
+        v
+    GraspLibrary.get(grasp_name)  ->  Grasp (YAML pose)
+        |
+        v
+    pre_grasp_pose(grasp, width)  ->  seven-channel pose
+        |
+        v
+    HandController.send_pose(pose)  ->  serial frame to microcontroller
+        |
+        v
+    GraspExecutor.execute_grasp(name)  ->  interpolated close
+        |
+        v
+    lift_trigger()  ->  operator lifts the forearm
+        |
+        v
+    Detector.detect(after_frame) plus HandLocator.locate(after_frame)
+        |
+        v
+    SuccessValidator.check(...)  ->  ValidationResult
+        |
+        v
+    decide_next(...)  ->  done OR retry_wider OR retry_tighter OR give_up
+
+
+14. WHAT IS DONE
+----------------
+
+Grasp library (database of grasp types):
+
+    [done]  six grasp types as YAML
+    [done]  auto-discovery and schema validation
+    [done]  meta with suitable_for and opening_width_cm
+    [done]  execute_grasp(name) command API
+    [done]  interpolation curves (linear, cosine, min_jerk)
+    [done]  servo trajectory smoothing and timing control
+    [done]  object to grasp mapping (eleven objects plus COCO aliases)
+
+Perception:
+
+    [done]  detector wrapper, lazy YOLO backend
+    [done]  mock detector for tests and demos
+    [done]  target selection, four strategies
+    [done]  hand locator via MediaPipe
+    [done]  width estimator, both RGB and depth paths
+    [done]  pre-grasp positioning, width-aware framework
+
+Validation:
+
+    [done]  before and after object detection
+    [done]  hand-region overlap check
+    [done]  success or failure result with reason
+    [done]  retry policy, wider or tighter or relift
+
+Pipeline:
+
+    [done]  end-to-end orchestration
+    [done]  human lift trigger
+    [done]  retry loop with state carried between attempts
+
+Tests: thirty-two unit tests, all passing.
+
+Demo: end-to-end mock run works. Live run runs the full path against
+a USB camera if YOLO is installed.
+
+
+15. WHAT IS LEFT TO BUILD
+-------------------------
+
+A. HARDWARE BLOCKED
+    Cannot be done without the physical hand and camera.
+
+    1. Pose YAML tuning. The six starter angle values in grasps/poses
+       are guesses. Run servo NAME --dry-run first to confirm the
+       YAMLs load, then on real hardware one at a time, and tweak
+       each until the pose looks right on the actual hand.
+
+    2. MAX_APERTURE_CM in pipeline/pipeline.py. Currently set to
+       twelve. Measure the actual fully-open span of the hand with a
+       ruler and update this. The pre-grasp math is wrong by whatever
+       amount this is wrong by.
+
+    3. WRIST_PITCH_FORWARD_MIN and _BACKWARD_MAX in hand/controller
+       .py. Placeholder values. Bench-test the safe pitch range and
+       tighten these before sending real frames.
+
+    4. px_per_cm calibration. To use the RGB-only width path, point
+       the camera at a ruler at the working distance and compute
+       pixels per centimeter. Add to configs/hardware.yaml and pass
+       through.
+
+    5. opening_width_cm per grasp YAML. Currently set by guess. After
+       pose tuning, measure the actual aperture each closed pose
+       leaves and update meta.opening_width_cm so pre-grasp math is
+       accurate.
+
+B. SOFTWARE, CAN BE DONE NOW
+    Not blocked by hardware, just not done yet.
+
+    6. Image library or labeled dataset. Empty by design. Depends on
+       whether you stick with the COCO-pretrained YOLO (works for
+       bottle, cup, apple, sports ball, orange, banana, cell phone)
+       or fine-tune for the missing objects (pen, marker, key, coin,
+       card).
+
+    7. configs/hardware.yaml is currently inert. demo.py reads its
+       own argparse defaults. Wire hardware.yaml in if you want one
+       source of truth for serial port, camera index, and so on.
+
+    8. hand_tracker.py refactor -- route its serial writes through
+       HandController so teleop and the grasp pipeline share one
+       serial owner. Today each opens the port independently. Fine
+       because they do not run together, but a footgun.
+
+    9. Smarter pick_target. The largest strategy is decent but a real
+       system probably wants closest to the hand or operator
+       specified.
+
+   10. Persistent retry context. Today retry_wider increases aperture
+       by a fixed one centimeter step. Calibrating the increment
+       from prior attempts (binary-search style) would be smarter on
+       the second retry.
+
+   11. Drop the explicit lift trigger. With a depth camera plus an
+       IMU on the forearm, the validator could detect the lift on
+       its own. Today it is a human-in-the-loop step. Not high
+       priority.
+
+C. OUT OF SCOPE FOR THIS REPO
+
+   12. Arm autonomy. The forearm is held by a human and has no
+       shoulder or elbow. If a future stand or full arm gets added,
+       the lift becomes autonomous and item eleven becomes
+       mandatory. The pipeline's lift_trigger callable is the
+       integration seam.
+
+   13. Reinforcement learned grasping. The README mentions it. The
+       framework is rule-based. Adding a learned policy looks like a
+       new grasp type (learned_bottle) that runs a model instead of
+       reading a YAML, same interface either way.
+
+   14. ROS. Every file is plain Python. If ROS is added later, each
+       package here maps cleanly to one node.
+
+
+16. RECOMMENDED BUILD ORDER
+---------------------------
+
+    1. python -m pytest tests/ -q
+        Verifies the framework is wired correctly on this machine.
+
+    2. python scripts/demo.py pipeline --mock
+        Verifies the full pipeline runs end-to-end with no hardware.
+
+    3. python scripts/demo.py servo pinch --dry-run
+        Verifies the YAMLs load and the controller produces sensible
+        servo frames.
+
+    4. python scripts/demo.py servo pinch --port <real port>
+        First time on hardware. Try every grasp this way before
+        chaining anything. Tweak the YAMLs.
+
+    5. Calibrate MAX_APERTURE_CM and per-grasp opening_width_cm.
+        Update WRIST_PITCH_FORWARD_MIN and _BACKWARD_MAX.
+
+    6. Install ultralytics and pull a YOLO weight (the default
+        yolov8n.pt downloads on first run).
+
+    7. python scripts/demo.py pipeline
+        Full demo with camera and hand. Hold a bottle. Operator
+        lifts on the prompt. The system reports success or failure
+        and the reason.
+
+    8. Iterate on retry-wider increment, target strategy, and so on.
+        Once the demo works for one object, add others.

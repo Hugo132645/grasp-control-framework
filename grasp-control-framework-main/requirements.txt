@@ -1,0 +1,7 @@
+numpy
+opencv-python
+mediapipe
+matplotlib
+pyserial
+pyyaml
+ultralytics  # optional, only needed for the YOLO detector backend

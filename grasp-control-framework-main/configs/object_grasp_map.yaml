@@ -1,0 +1,23 @@
+# object class label maps to grasp name
+# add a new row to teach the system a new object
+
+default: power
+
+mapping:
+  bottle: cylindrical
+  can: cylindrical
+  cup: cylindrical
+  pen: tripod
+  marker: tripod
+  key: lateral
+  card: lateral
+  coin: pinch
+  ball: power
+  apple: power
+  mug: hook
+  # COCO label aliases, the default YOLO model emits these strings
+  # several items above are not in COCO and will only resolve if you train a custom detector for them
+  "sports ball": power
+  orange: power
+  banana: power
+  "cell phone": pinch

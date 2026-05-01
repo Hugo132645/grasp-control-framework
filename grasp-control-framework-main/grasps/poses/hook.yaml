@@ -1,0 +1,13 @@
+name: hook
+description: Fingers curled into a hook, thumb relaxed — for carrying by handle.
+pose:
+  THUMB: 40
+  INDEX: 160
+  MIDDLE: 160
+  RING: 110
+  PINKY: 160
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [bag_handle, mug_handle]
+  opening_width_cm: 4.0

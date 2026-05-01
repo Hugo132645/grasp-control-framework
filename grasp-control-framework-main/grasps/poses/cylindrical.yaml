@@ -1,0 +1,13 @@
+name: cylindrical
+description: All fingers wrap around a cylinder; thumb opposes.
+pose:
+  THUMB: 130
+  INDEX: 160
+  MIDDLE: 160
+  RING: 110
+  PINKY: 160
+  WRIST_ROLL: 135
+  WRIST_PITCH: 90
+meta:
+  suitable_for: [bottle, can, cup]
+  opening_width_cm: 6.5

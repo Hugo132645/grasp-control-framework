@@ -1,0 +1,13 @@
+serial:
+  port: COM5
+  baud: 115200
+
+camera:
+  index: 0
+  # set if not using a depth camera
+  px_per_cm: null
+
+detector:
+  backend: yolo
+  model_path: null
+  conf_threshold: 0.4
